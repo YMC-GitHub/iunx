@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -21,10 +22,9 @@ import (
 )
 
 // 版本信息
-const Version = "v1.0.0"
-const Author = "ymc-github <yemiancheng1993@163.com> 2026-12-06"
+const Version = "v2026.12.13"
+const Author = "ymc-github <yemiancheng1993@163.com> (https://github.com/ymc-gitHub)"
 
-// 总览帮助（使用 {bin} 占位符，输出时替换为实际可执行文件名）
 var usage = `批量文件统一重命名 & AES加解密工具
 
 概要
@@ -36,6 +36,7 @@ var usage = `批量文件统一重命名 & AES加解密工具
 
 命令
   uni              自动续号重命名（永不覆盖，从已存在最大编号+1 开始）
+  uni/undo         按 uni.log 反向恢复 uni 的重命名（支持 --dry-run）
   rename           按 "前缀_编号.扩展名" 批量重命名（不检测已有序号）
   detect           检测已存在的最大编号，并输出下一个可用编号
   index            输出编号序列（不涉及文件操作）
@@ -65,6 +66,10 @@ var usage = `批量文件统一重命名 & AES加解密工具
   -l, --index-max-length      编号长度                      (默认: 4)
   -f, --index-fill-text       补位字符                      (默认: 0)
 
+uni 日志参数（uni、uni/undo 使用）
+      --log-file              uni 日志路径（默认: <目标目录>/uni.log）
+      --clean-log             undo 成功后从日志移除已恢复条目
+
 编辑参数（name/edit/add、name/edit/del 使用）
       --prefix                添加/移除的前缀               (默认: 空)
       --suffix                添加/移除的后缀（扩展名前）   (默认: 空)
@@ -80,7 +85,7 @@ PDF 转图片参数（pdf2png 使用）
       --converted-suffix      转换后文件名后缀               (默认: -converted)
 
 通用预览
-      --dry-run               仅预览，不落盘（编辑/压缩/转换类命令使用）
+      --dry-run               仅预览，不落盘（编辑/压缩/转换/undo 类命令使用）
 
 加解密参数（encode/decode 使用）
       --password              加解密密码                    (必填)
@@ -88,26 +93,21 @@ PDF 转图片参数（pdf2png 使用）
       --clean                 加密后删原文 / 解密后删加密文件(默认: false)
 
 示例
-  # 自动续号重命名
+  # 自动续号重命名（自动写 <目标目录>/uni.log）
   {bin} --cmd uni -i images -p iunx -l 4 -e jpg,png
+
+  # 按日志反向恢复
+  {bin} --cmd uni/undo -i images --dry-run
+  {bin} --cmd uni/undo -i images --clean-log
 
   # 预览给文件名加前后缀
   {bin} --cmd name/edit/add -i images --prefix "2026-" --suffix "-done" --dry-run
 
-  # 从文件名删除前缀/后缀/正则片段
-  {bin} --cmd name/edit/del -i images --prefix "2026-" --text-pattern '-?\d{8}' --dry-run
-
   # 压缩 JPEG（quality 80）
   {bin} --cmd jpg/compress -i images -e jpg,jpeg --quality 80
 
-  # 预览压缩 PNG
-  {bin} --cmd png/compress -i images -e png --dry-run
-
   # PDF 转 PNG（DPI 200）
   {bin} --cmd pdf2png -i images -e pdf --format png --dpi 200
-
-  # PDF 转 JPG（预览）
-  {bin} --cmd pdf2png -i images -e pdf --format jpg --dpi 150 --dry-run
 
   # 加密并删除原文
   {bin} --cmd encode -i images --password "secret" --clean
@@ -115,29 +115,50 @@ PDF 转图片参数（pdf2png 使用）
 更多帮助
   {bin} help <cmd>   查看指定命令的详细帮助
   例如: {bin} help uni
-        {bin} help jpg/compress
+        {bin} help uni/undo
         {bin} help pdf2png
         {bin} help encode
 `
 
-// 每个命令的专属帮助文本（使用 {bin} 占位符）
 var cmdUsages = map[string]string{
 	"uni": `用法: {bin} --cmd uni [选项]
 
 功能：自动续号重命名（永不覆盖）。扫描目标目录中已存在的 "前缀_数字.扩展名" 形式
       的最大编号，然后从 "最大编号+1" 开始，按排序依次给匹配文件重命名。
+      执行时自动把 "旧名 -> 新名" 追加写入 <目标目录>/uni.log（可用 --log-file 覆盖），
+      之后可用 uni/undo 反向恢复。
 
 适用参数：
   -i, --image-dir         目标目录（默认: images）
   -p, --name-prefix       重命名前缀（默认: iunx）
-  -s, --index-start       起始编号（仅 index/name/path/rename 使用，uni 自动续号忽略）
+  -s, --index-start       起始编号（uni 自动续号忽略）
   -l, --index-max-length  编号长度（默认: 4）
   -f, --index-fill-text   补位字符（默认: 0）
   -e, --file-suffix-pattern 文件后缀过滤（默认: jpeg,jpg,png）
   --file-name-pattern     文件名关键词过滤（默认: *）
+  --log-file              uni 日志路径（默认: <目标目录>/uni.log）
 
 示例：
   {bin} --cmd uni -i images -p iunx -l 4 -f 0 -e jpg,png
+`,
+
+	"uni/undo": `用法: {bin} --cmd uni/undo [选项]
+
+功能：读取 uni.log，逆序把 "新名 -> 旧名" 恢复，撤销 uni 的重命名。
+      默认读取 <目标目录>/uni.log（可用 --log-file 指定）。
+      支持 --dry-run 仅预览；--clean-log 在成功后从日志移除已恢复条目。
+      自动跳过不存在的文件、目标名已存在的冲突条目，并打印原因。
+
+适用参数：
+  -i, --image-dir         目标目录（默认: images）
+  --log-file              uni 日志路径（默认: <目标目录>/uni.log）
+  --clean-log             undo 成功后从日志移除已恢复条目
+  --dry-run               仅预览，不落盘
+
+示例：
+  {bin} --cmd uni/undo -i images --dry-run
+  {bin} --cmd uni/undo -i images
+  {bin} --cmd uni/undo -i images --clean-log
 `,
 
 	"rename": `用法: {bin} --cmd rename [选项]
@@ -209,7 +230,6 @@ var cmdUsages = map[string]string{
 	"name/list": `用法: {bin} --cmd name/list [选项]
 
 功能：列出当前目录下目标文件的现有文件名（不重命名，仅展示）。
-      过滤逻辑与 name 命令一致，便于对照预览。
 
 适用参数：
   -i, --image-dir         目标目录（默认: images）
@@ -271,7 +291,7 @@ var cmdUsages = map[string]string{
   -i, --image-dir         目标目录（默认: images）
   -e, --file-suffix-pattern 文件后缀过滤（默认: jpeg,jpg,png；本命令建议 jpg,jpeg）
   --file-name-pattern     文件名关键词过滤（默认: *）
-  --quality               JPEG 质量 1..100（默认: 80；越小体积越小、画质越低）
+  --quality               JPEG 质量 1..100（默认: 80）
   --compressed-suffix     压缩后文件名后缀（默认: -compressed）
   --dry-run               仅预览，不落盘
 
@@ -284,8 +304,6 @@ var cmdUsages = map[string]string{
 
 功能：压缩 PNG 图片。对目标文件用 Go 标准库解码后重新编码，
       输出 "<基础名><compressed-suffix>.png"，不覆盖原文件。
-      注意：Go 标准库 png 无 quality 参数，压缩率取决于图像内容，
-      通常能减小体积；如需更激进压缩可后续接入 zopfli/oxipng。
       自动跳过已以 <compressed-suffix> 结尾的产物，避免重复压缩。
       加 --dry-run 仅预览，不落盘。
 
@@ -306,7 +324,6 @@ var cmdUsages = map[string]string{
 功能：把 PDF 转为图片。依赖外部工具 pdftocairo（poppler-utils）。
       默认输出 PNG，可通过 --format jpg|jpeg 输出 JPEG。
       输出 "<基础名><converted-suffix>-<页码>.<png|jpg>"，不覆盖原 PDF。
-      多页 PDF 会按页生成多张图片（页码由 pdftocairo 自动追加）。
       自动跳过已以 <converted-suffix> 结尾的产物，避免重复转换。
       加 --dry-run 仅预览，不落盘。
 
@@ -394,7 +411,7 @@ var cmdUsages = map[string]string{
 `,
 }
 
-// binName 返回当前可执行文件名（去掉 .exe 后缀），用于替换帮助文本中的 {bin}
+// binName 返回当前可执行文件名（去掉 .exe 后缀）
 func binName() string {
 	name := filepath.Base(os.Args[0])
 	name = strings.TrimSuffix(name, ".exe")
@@ -405,12 +422,10 @@ func binName() string {
 	return name
 }
 
-// renderHelp 把帮助文本中的 {bin} 替换为实际可执行文件名
 func renderHelp(text string) string {
 	return strings.ReplaceAll(text, "{bin}", binName())
 }
 
-// printCmdHelp 输出指定命令的帮助；未收录则回退总览
 func printCmdHelp(cmd string) {
 	if cmd == "" {
 		fmt.Fprintf(os.Stderr, renderHelp(usage))
@@ -425,9 +440,6 @@ func printCmdHelp(cmd string) {
 }
 
 func main() {
-	// ==============================
-	// help <cmd> 预扫描
-	// ==============================
 	if len(os.Args) >= 2 && os.Args[1] == "help" {
 		if len(os.Args) >= 3 {
 			printCmdHelp(os.Args[2])
@@ -465,6 +477,8 @@ func main() {
 		format          string
 		dpi             int
 		convertedSuffix string
+		logFile         string
+		cleanLog        bool
 	)
 
 	flag.StringVar(&cmd, "c", "rename", "")
@@ -499,6 +513,8 @@ func main() {
 	flag.StringVar(&format, "format", "png", "")
 	flag.IntVar(&dpi, "dpi", 200, "")
 	flag.StringVar(&convertedSuffix, "converted-suffix", "-converted", "")
+	flag.StringVar(&logFile, "log-file", "", "")
+	flag.BoolVar(&cleanLog, "clean-log", false, "")
 
 	flag.Parse()
 
@@ -510,25 +526,21 @@ func main() {
 		fmt.Println(Version)
 		return
 	}
-
 	if author {
 		fmt.Println(Author)
 		return
 	}
 
-	// decode 自动强制只处理加密后缀
 	if cmd == "decode" {
 		fileSuffixPatrn = safeSuffix
 	}
 
-	// 获取所有文件
 	allFiles, err := getImageFiles(imageDir, fileSuffixPatrn)
 	if err != nil {
 		fmt.Println("读取文件错误:", err)
 		return
 	}
 
-	// 过滤文件
 	var targetFiles []string
 	for _, f := range allFiles {
 		if fileNamePattern == "*" || strings.Contains(f, fileNamePattern) {
@@ -536,10 +548,9 @@ func main() {
 		}
 	}
 
-	executeCommand(cmd, imageDir, namePrefix, indexStart, indexMaxLen, indexFillText, allFiles, targetFiles, password, safeSuffix, clean, editPrefix, editSuffix, textPattern, dryRun, quality, compressedSuffix, format, dpi, convertedSuffix)
+	executeCommand(cmd, imageDir, namePrefix, indexStart, indexMaxLen, indexFillText, allFiles, targetFiles, password, safeSuffix, clean, editPrefix, editSuffix, textPattern, dryRun, quality, compressedSuffix, format, dpi, convertedSuffix, logFile, cleanLog)
 }
 
-// detectMaxIndex 只匹配 前缀_数字. 格式，不会读取时间戳数字
 func detectMaxIndex(files []string, prefix string) int {
 	maxNum := 0
 	reg := regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `_(\d+)\.`)
@@ -595,6 +606,89 @@ func getImageFiles(dir string, exts string) ([]string, error) {
 }
 
 // ------------------------------
+// uni.log 读写
+// ------------------------------
+// uniLogPath 计算日志路径：优先 --log-file，否则 <dir>/uni.log
+func uniLogPath(dir, logFile string) string {
+	if logFile != "" {
+		return logFile
+	}
+	return filepath.Join(dir, "uni.log")
+}
+
+// appendUniLog 追加一条 "uni: old -> new" 记录
+func appendUniLog(logPath, oldName, newName string) error {
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintf(f, "uni: %s -> %s\n", oldName, newName)
+	return err
+}
+
+// uniLogEntry 一条日志
+type uniLogEntry struct {
+	Old string
+	New string
+}
+
+// readUniLog 读取日志，按行解析 "uni: old -> new"
+func readUniLog(logPath string) ([]uniLogEntry, error) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var entries []uniLogEntry
+	sc := bufio.NewScanner(f)
+	// 文件名可能较长，放宽 buffer
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if !strings.HasPrefix(line, "uni: ") {
+			continue
+		}
+		body := strings.TrimPrefix(line, "uni: ")
+		idx := strings.Index(body, " -> ")
+		if idx < 0 {
+			continue
+		}
+		oldName := body[:idx]
+		newName := body[idx+len(" -> "):]
+		if oldName == "" || newName == "" {
+			continue
+		}
+		entries = append(entries, uniLogEntry{Old: oldName, New: newName})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// rewriteUniLog 用保留的条目重写日志（用于 --clean-log）
+func rewriteUniLog(logPath string, entries []uniLogEntry) error {
+	tmp := logPath + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(f)
+	for _, e := range entries {
+		fmt.Fprintf(w, "uni: %s -> %s\n", e.Old, e.New)
+	}
+	if err := w.Flush(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	f.Close()
+	return os.Rename(tmp, logPath)
+}
+
+// ------------------------------
 // AES 加解密
 // ------------------------------
 func generateKey(pwd string) []byte {
@@ -647,14 +741,12 @@ func decryptFile(inPath, outPath string, key []byte) error {
 	return nil
 }
 
-// editFileName 在文件名上添加前缀/后缀（后缀添加在扩展名前）
 func editFileName(fname, pre, suf string) string {
 	ext := filepath.Ext(fname)
 	base := strings.TrimSuffix(fname, ext)
 	return pre + base + suf + ext
 }
 
-// delFileName 从文件名（不含扩展名）中移除前缀/后缀/正则匹配片段
 func delFileName(fname, pre, suf, pattern string) (string, error) {
 	ext := filepath.Ext(fname)
 	base := strings.TrimSuffix(fname, ext)
@@ -676,13 +768,11 @@ func delFileName(fname, pre, suf, pattern string) (string, error) {
 	return base + ext, nil
 }
 
-// compressedName 生成压缩后的文件名：<base><suffix><ext>
 func compressedName(fname, suffix, ext string) string {
 	base := strings.TrimSuffix(fname, filepath.Ext(fname))
 	return base + suffix + ext
 }
 
-// compressJPEG 解码 JPEG 后按 quality 重新编码
 func compressJPEG(inPath, outPath string, quality int) error {
 	inf, err := os.Open(inPath)
 	if err != nil {
@@ -710,7 +800,6 @@ func compressJPEG(inPath, outPath string, quality int) error {
 	return jpeg.Encode(outf, img, &jpeg.Options{Quality: quality})
 }
 
-// compressPNG 解码 PNG 后重新编码（Go 标准库无 quality，使用默认压缩）
 func compressPNG(inPath, outPath string) error {
 	inf, err := os.Open(inPath)
 	if err != nil {
@@ -733,9 +822,6 @@ func compressPNG(inPath, outPath string) error {
 	return enc.Encode(outf, img)
 }
 
-// ------------------------------
-// PDF 转图片（依赖 pdftocairo）
-// ------------------------------
 func pdfToImages(pdfPath, outPrefix, format string, dpi int) error {
 	if _, err := exec.LookPath("pdftocairo"); err != nil {
 		return fmt.Errorf("未找到 pdftocairo，请先安装 poppler-utils（Windows 可装 poppler for Windows）: %w", err)
@@ -776,6 +862,7 @@ func executeCommand(
 	editPrefix, editSuffix, textPattern string, dryRun bool,
 	quality int, compressedSuffix string,
 	format string, dpi int, convertedSuffix string,
+	logFile string, cleanLog bool,
 ) {
 	switch cmd {
 
@@ -786,12 +873,113 @@ func executeCommand(
 		}
 		maxNum := detectMaxIndex(allFiles, prefix)
 		nextIdx := maxNum + 1
+		logPath := uniLogPath(dir, logFile)
 		for _, fname := range targetFiles {
 			ext := strings.ToLower(filepath.Ext(fname))
 			newName := newFileName(prefix, nextIdx, maxLen, fill, ext)
-			_ = os.Rename(filepath.Join(dir, fname), filepath.Join(dir, newName))
+			oldPath := filepath.Join(dir, fname)
+			newPath := filepath.Join(dir, newName)
+			if err := os.Rename(oldPath, newPath); err != nil {
+				fmt.Printf("uni 失败: %s -> %s (%v)\n", fname, newName, err)
+				continue
+			}
 			fmt.Printf("uni: %s -> %s\n", fname, newName)
+			if err := appendUniLog(logPath, fname, newName); err != nil {
+				fmt.Printf("uni 日志写入失败: %v\n", err)
+			}
 			nextIdx++
+		}
+		fmt.Printf("uni 日志: %s\n", logPath)
+
+	// ==============================
+	// uni/undo：按 uni.log 反向恢复
+	// ==============================
+	case "uni/undo":
+		logPath := uniLogPath(dir, logFile)
+		entries, err := readUniLog(logPath)
+		if err != nil {
+			fmt.Printf("读取 uni 日志失败: %v\n", err)
+			return
+		}
+		if len(entries) == 0 {
+			fmt.Println("uni 日志为空，无需恢复")
+			return
+		}
+
+		var kept []uniLogEntry
+		var done, skipped int
+
+		// 逆序恢复，避免链式重命名（A->B, B->C）时顺序错乱
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			newPath := filepath.Join(dir, e.New)
+			oldPath := filepath.Join(dir, e.Old)
+
+			if _, err := os.Stat(newPath); err != nil {
+				fmt.Printf("uni/undo: 跳过（不存在）%s\n", e.New)
+				skipped++
+				continue
+			}
+			if _, err := os.Stat(oldPath); err == nil {
+				fmt.Printf("uni/undo: 跳过（目标已存在）%s -> %s\n", e.New, e.Old)
+				skipped++
+				continue
+			}
+
+			if dryRun {
+				fmt.Printf("uni/undo(dry-run): %s -> %s\n", e.New, e.Old)
+				kept = append(kept, e)
+				done++
+				continue
+			}
+
+			if err := os.Rename(newPath, oldPath); err != nil {
+				fmt.Printf("uni/undo 失败: %s -> %s (%v)\n", e.New, e.Old, err)
+				skipped++
+				continue
+			}
+			fmt.Printf("uni/undo: %s -> %s\n", e.New, e.Old)
+			done++
+			// 默认不保留已恢复条目；仅当 --clean-log 时才重写日志
+			// 非 clean-log 时 kept 不追加，等价于"逻辑上已消费"
+			if !cleanLog {
+				// 保留原日志不动，便于人工核对
+				kept = append(kept, e)
+			}
+		}
+
+		if cleanLog && !dryRun {
+			// 注意：kept 目前只包含 dry-run 或未 clean 的条目；
+			// 这里我们希望"成功恢复的条目从日志移除"，所以需要重新计算。
+			// 简化：clean-log 语义 = 恢复成功的条目不再写回日志。
+			// 重新遍历 entries，过滤掉"已成功恢复"的条目。
+			var remain []uniLogEntry
+			for _, e := range entries {
+				newPath := filepath.Join(dir, e.New)
+				oldPath := filepath.Join(dir, e.Old)
+				// 若 new 已不存在且 old 存在，认为已恢复，移除
+				if _, errN := os.Stat(newPath); errN != nil {
+					if _, errO := os.Stat(oldPath); errO == nil {
+						continue
+					}
+				}
+				remain = append(remain, e)
+			}
+			if err := rewriteUniLog(logPath, remain); err != nil {
+				fmt.Printf("重写 uni 日志失败: %v\n", err)
+			} else {
+				fmt.Printf("uni 日志已更新: %s（保留 %d 条）\n", logPath, len(remain))
+			}
+		}
+
+		fmt.Printf("uni/undo 完成: 恢复 %d 条，跳过 %d 条\n", done, skipped)
+
+	case "rename":
+		for i, f := range targetFiles {
+			ext := strings.ToLower(filepath.Ext(f))
+			newName := newFileName(prefix, start+i, maxLen, fill, ext)
+			os.Rename(filepath.Join(dir, f), filepath.Join(dir, newName))
+			fmt.Printf("rename: %s -> %s\n", f, newName)
 		}
 
 	case "detect":
@@ -871,9 +1059,6 @@ func executeCommand(
 			fmt.Printf("name/edit/del: %s -> %s\n", fname, newName)
 		}
 
-	// ==============================
-	// 压缩 JPEG：输出 *-compressed.jpg
-	// ==============================
 	case "jpg/compress":
 		if len(targetFiles) == 0 {
 			fmt.Println("未匹配到文件")
@@ -905,9 +1090,6 @@ func executeCommand(
 			fmt.Printf("jpg/compress: %s -> %s (quality=%d)\n", fname, newName, quality)
 		}
 
-	// ==============================
-	// 压缩 PNG：输出 *-compressed.png
-	// ==============================
 	case "png/compress":
 		if len(targetFiles) == 0 {
 			fmt.Println("未匹配到文件")
@@ -939,9 +1121,6 @@ func executeCommand(
 			fmt.Printf("png/compress: %s -> %s\n", fname, newName)
 		}
 
-	// ==============================
-	// PDF 转图片：输出 *<converted-suffix>-<page>.<png|jpg>
-	// ==============================
 	case "pdf2png":
 		if len(targetFiles) == 0 {
 			fmt.Println("未匹配到文件")
@@ -985,14 +1164,6 @@ func executeCommand(
 	case "path/list":
 		for _, f := range targetFiles {
 			fmt.Println(filepath.Join(dir, f))
-		}
-
-	case "rename":
-		for i, f := range targetFiles {
-			ext := strings.ToLower(filepath.Ext(f))
-			newName := newFileName(prefix, start+i, maxLen, fill, ext)
-			os.Rename(filepath.Join(dir, f), filepath.Join(dir, newName))
-			fmt.Printf("rename: %s -> %s\n", f, newName)
 		}
 
 	case "encode":

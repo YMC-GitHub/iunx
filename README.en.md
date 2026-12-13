@@ -1,113 +1,383 @@
-# iunx - Batch File Renaming & AES Encryption/Decryption Tool
-An all-in-one batch file processing utility supporting auto-increment renaming, keyword filtering and AES-256 file encryption/decryption. Available for native execution and Docker container deployment.
+# iunx
 
-## ✨ Core Features
-1. **`uni` Smart auto-increment rename**: Auto fetch max existing index and increment sequentially to avoid overwriting files permanently
-2. **`rename` Custom-start manual batch renaming**: Specify starting index manually
-3. **`detect` Query maximum existing index**: Output pure numeric values for easy shell script parsing
-4. **`index/name/path` Preview commands**: Preview serial numbers, target filenames or full absolute paths without modifying files
-5. **`encode/decode` AES-256-CTR file encryption & decryption**: Secure symmetric file cipher
-6. **`--file-name-pattern` Global filename keyword filter**: Apply filename filtering across all supported subcommands
+Batch file renaming, image processing, and AES encryption tool.
 
-## 📌 Full CLI Parameter Reference
-| Short Flag | Long Flag | Description | Default Value |
-|------------|-----------|-------------|---------------|
-| `-c` | `--cmd` | Specify running subcommand: `uni/rename/detect/index/name/path/encode/decode` | `rename` |
-| `-i` | `--image-dir` | Target working directory storing source files | `images` |
-| `-p` | `--name-prefix` | Custom filename prefix for renaming | `iunx` |
-| `-s` | `--index-start` | Manually defined starting numeric index | `1` |
-| `-l` | `--index-max-length` | Total digit length for zero-padding serial numbers | `4` |
-| `-f` | `--index-fill-text` | Fill character used for serial number padding | `0` |
-| `-e` | `--file-suffix-pattern` | Suffix filter, comma-separated extension list | `jpg,jpeg,png` |
-| - | `--file-name-pattern` | Filter files containing specified keyword; `*` matches all items | `*` |
-| - | `--password` | Master passphrase for encryption & decryption (required for encode/decode) | N/A |
-| - | `--safe-file-suffix` | Custom suffix appended to encrypted files | `enc` |
-| - | `--clean` | Delete original source file after encode; delete encrypted `.enc` file after successful decode | `false` |
-| `-h` | `--help` | Print full usage document and exit | N/A |
-| `-v` | `--version` | Print application version and exit | N/A |
+`iunx` performs batch renaming with auto-incrementing indices, adds/removes
+prefixes and suffixes, removes regex-matched fragments, compresses JPEG/PNG,
+converts PDF to images, and encrypts/decrypts files with AES-CTR.
 
-> Optimization Note: `decode` subcommand automatically filters files with defined encrypted suffix, no need to manually set `--file-suffix-pattern enc`.
+- Language: Go (single `main` package)
+- Platform: Linux / WSL / Windows (PDF conversion requires `pdftocairo`)
+- Binary fallback name: `iunx`
 
-## 🚀 Common Usage Examples
-### 1. Auto-increment rename (No overwriting risk)
+---
+
+## Features
+
+- **Auto-increment rename** — never overwrites; starts from the max existing
+  index + 1, writes `uni.log` for undo
+- **Undo** — reverse a `uni` run from `uni.log` (with `--dry-run` and
+  `--clean-log`)
+- **Batch rename** — `prefix_index.ext` (does not detect existing indices)
+- **Detect / index / preview** — inspect max index, output index sequences,
+  preview new names or full paths
+- **Name editing** — add or remove prefixes/suffixes, remove regex-matched
+  fragments
+- **Image compression** — re-encode JPEG (with `--quality`) or PNG, output
+  `*-compressed.*`
+- **PDF to image** — convert PDFs via `pdftocairo` to PNG/JPEG, output
+  `*-converted-<page>.*`
+- **AES-CTR encryption** — encrypt/decrypt files with a password, optional
+  cleanup of the source after processing
+- **Dry-run everywhere** — preview editing, compression, conversion, and undo
+
+---
+
+## Installation
+
 ```bash
-./bin/iunx -c uni -i /data --file-name-pattern "2026-06-03"
+# Build from source
+go build -o iunx .
+
+# Or install into $GOBIN / $GOPATH/bin
+go install .
 ```
 
-### 2. Detect maximum existing serial number in target folder
+PDF conversion requires `pdftocairo` (from poppler-utils):
+
 ```bash
-./bin/iunx -c detect -i /data
+# Alpine
+apk add --no-cache poppler-utils
+
+# Debian / Ubuntu
+sudo apt install poppler-utils
+
+# Windows
+# Install poppler for Windows and add it to PATH
 ```
 
-### 3. Manual batch rename with custom start index and prefix
-```bash
-./bin/iunx -c rename -i /data -s 100 -p myfile
+---
+
+## Usage
+
+```
+iunx --cmd <command> [options]
+iunx help <command>
 ```
 
-### 4. Batch encrypt target files
+### Commands
+
+| Command | Description |
+|---|---|
+| `uni` | Auto-increment rename (never overwrites, writes `uni.log`) |
+| `uni/undo` | Reverse `uni` from `uni.log` (supports `--dry-run`) |
+| `rename` | Batch rename to `prefix_index.ext` (no existing-index detection) |
+| `detect` | Print the max existing index and the next available index |
+| `index` | Print the index sequence (no file operations) |
+| `name` | Preview the new file names after renaming |
+| `name/list` | List current target file names |
+| `name/edit/add` | Add prefix/suffix to file names (`--dry-run` supported) |
+| `name/edit/del` | Remove prefix/suffix/regex fragments (`--dry-run` supported) |
+| `jpg/compress` | Compress JPEG (`--quality`, output `*-compressed.jpg`) |
+| `png/compress` | Compress PNG (output `*-compressed.png`) |
+| `pdf2png` | Convert PDF to images via `pdftocairo` (PNG/JPEG) |
+| `path` | Preview the new full paths after renaming |
+| `path/list` | List current target full paths |
+| `encode` | AES-CTR encrypt target files (requires `--password`) |
+| `decode` | Decrypt `.enc` files (requires `--password`, only encrypted suffix) |
+
+### Shared options
+
+| Option | Description | Default |
+|---|---|---|
+| `-i, --image-dir <dir>` | Target directory | `images` |
+| `-e, --file-suffix-pattern <list>` | Comma-separated suffix filter | `jpeg,jpg,png` |
+| `--file-name-pattern <kw>` | File name keyword filter | `*` |
+| `-h, --help` | Show help | — |
+| `-v, --version` | Show version | — |
+| `--author` | Show author | — |
+
+### Index options (used by `uni`/`rename`/`detect`/`index`/`name`/`path`)
+
+| Option | Description | Default |
+|---|---|---|
+| `-p, --name-prefix <s>` | Rename prefix | `iunx` |
+| `-s, --index-start <n>` | Start index | `1` |
+| `-l, --index-max-length <n>` | Index width | `4` |
+| `-f, --index-fill-text <s>` | Fill character | `0` |
+
+### `uni.log` options (used by `uni`, `uni/undo`)
+
+| Option | Description | Default |
+|---|---|---|
+| `--log-file <path>` | `uni` log path | `<target-dir>/uni.log` |
+| `--clean-log` | Remove restored entries from the log after `undo` | `false` |
+
+### Edit options (used by `name/edit/add`, `name/edit/del`)
+
+| Option | Description | Default |
+|---|---|---|
+| `--prefix <s>` | Prefix to add/remove | empty |
+| `--suffix <s>` | Suffix to add/remove (before extension) | empty |
+| `--text-pattern <re>` | Regex to remove (any position) | empty (ignored) |
+
+### Compression options (used by `jpg/compress`, `png/compress`)
+
+| Option | Description | Default |
+|---|---|---|
+| `--quality <n>` | JPEG quality 1..100 | `80` |
+| `--compressed-suffix <s>` | Output file name suffix | `-compressed` |
+
+### PDF options (used by `pdf2png`)
+
+| Option | Description | Default |
+|---|---|---|
+| `--format <fmt>` | Output format: `png`, `jpg`, `jpeg` | `png` |
+| `--dpi <n>` | Render DPI | `200` |
+| `--converted-suffix <s>` | Output file name suffix | `-converted` |
+
+### Preview
+
+| Option | Description | Default |
+|---|---|---|
+| `--dry-run` | Preview only, no writes (edit/compress/convert/undo) | `false` |
+
+### Encryption options (used by `encode`, `decode`)
+
+| Option | Description | Default |
+|---|---|---|
+| `--password <pwd>` | Password (required) | — |
+| `--safe-file-suffix <s>` | Encrypted suffix | `enc` |
+| `--clean` | Delete source after encrypt / delete encrypted file after decrypt | `false` |
+
+---
+
+## Examples
+
+### Auto-increment rename
+
 ```bash
-./bin/iunx -c encode -i /data --password 123456
+iunx --cmd uni -i images -p iunx -l 4 -e jpg,png
 ```
 
-### 5. Decrypt + auto remove encrypted source file
+### Undo
+
 ```bash
-./bin/iunx -c decode -i /data --password 123456 --clean
+# Preview
+iunx --cmd uni/undo -i images --dry-run
+
+# Apply
+iunx --cmd uni/undo -i images
+
+# Also prune restored entries from the log
+iunx --cmd uni/undo -i images --clean-log
 ```
 
-## 🐳 Docker Container Deployment Guide
-### 1. Build Docker Images
-```bash
-# Compile binary and export executable to local bin folder
-docker build --progress=plain -f Dockerfile.iunx --target export -o bin .
+### Add prefix/suffix
 
-# Build runtime docker image for container execution
-docker build --progress=plain -f Dockerfile.iunx --target runtime -t ymc/iunx .
+```bash
+# Preview
+iunx --cmd name/edit/add -i images --prefix "2026-" --suffix "-done" --dry-run
+
+# Apply
+iunx --cmd name/edit/add -i images --prefix "2026-" --suffix "-done"
 ```
 
-### 2. Run inside Docker Container with directory mount
-```bash
-# Enter interactive container shell
-docker run -it --rm -w /app -v "$(pwd):/app" -v "/mnt/i/capture4:/data" ymc/iunx bash
+### Remove prefix/suffix/regex
 
-# Check help & version
-iunx --help
+```bash
+iunx --cmd name/edit/del -i images --prefix "2026-" --suffix "-done" --text-pattern "-copy" --dry-run
+iunx --cmd name/edit/del -i images --text-pattern '-?\d{8}' --dry-run
+```
+
+### Compress JPEG
+
+```bash
+iunx --cmd jpg/compress -i images -e jpg,jpeg --quality 80
+iunx --cmd jpg/compress -i images -e jpg --quality 60 --dry-run
+```
+
+### Compress PNG
+
+```bash
+iunx --cmd png/compress -i images -e png
+iunx --cmd png/compress -i images -e png --dry-run
+```
+
+### PDF to image
+
+```bash
+iunx --cmd pdf2png -i images -e pdf --format png --dpi 200
+iunx --cmd pdf2png -i images -e pdf --format jpg --dpi 150 --dry-run
+```
+
+### Detect / index / preview
+
+```bash
+iunx --cmd detect -i images -p iunx
+iunx --cmd index  -i images -s 1 -l 4 -f 0
+iunx --cmd name   -i images -p iunx -s 1 -l 4
+iunx --cmd path   -i images -p iunx -s 1 -l 4
+```
+
+### Encrypt / decrypt
+
+```bash
+# Encrypt and delete the source
+iunx --cmd encode -i images --password "secret" --clean
+
+# Decrypt and delete the encrypted file
+iunx --cmd decode -i images --password "secret" --clean
+```
+
+### Help and version
+
+```bash
+iunx help
+iunx help uni/undo
 iunx --version
-
-# Auto increment rename with keyword filter
-iunx -c uni -i /data --file-name-pattern "2026-06-03"
-
-# Detect max index with custom prefix
-iunx -c detect -i /data -p "iunx"
-
-# Encrypt matched files with clean flag (delete origin after encryption)
-iunx -c encode -i /data --password 123456 --clean # --safe-file-suffix "enc" --file-name-pattern "1605bg_0001" 
-
-# Decrypt matched encrypted files and remove .enc after success
-iunx -c decode -i /data --password 123456 --clean # --safe-file-suffix "enc" --file-name-pattern "bg_0001"
-
-# Additional rename samples
-iunx -c uni -i /data --file-name-pattern "001.mp4"
-iunx -c uni -i /data --file-name-pattern "002.mp4"
-iunx -c uni -i /data -p "bg"
+iunx --author
 ```
 
-### 3. Benefits of Containerized Runtime
-- Prebuilt binary, no local Go compiler/environment installation required
-- Consistent execution behavior across Linux/Windows/macOS platforms
-- Isolated runtime environment without polluting host system filesystem
+---
 
-## 📁 Project Structure
+## Behavior details
+
+### `uni` and `uni.log`
+
+`uni` scans the target directory for files matching `prefix_<number>.<ext>`,
+detects the **maximum existing index**, then renames matched files starting
+from `max+1` in sorted order. Every rename is appended to `uni.log` as:
+
 ```
-iunx/
-├── cmd/iunx/main.go    # Application entry source code
-├── Dockerfile.iunx     # Multi-stage Docker build definition
-├── README.md           # Chinese documentation
-├── README.en.md        # English documentation
-└── bin/                # Compiled static executable binaries
+uni: <old> -> <new>
 ```
 
-## 🛡️ Security Features
-- `uni` logic avoids file overwriting: automatically scan existing prefixed files and start increment from max index +1
-- File encryption powered by industry-standard **AES-256-CTR** symmetric cipher
-- Precise file filtering via filename keyword matching to prevent unintended file operations
-- All rename/encrypt/decrypt actions output runtime logs for audit and traceability
+The log path defaults to `<target-dir>/uni.log` and can be overridden with
+`--log-file`.
+
+### `uni/undo`
+
+Reads `uni.log` and reverses entries **in reverse order** (to handle chained
+renames like `A→B, B→C`). It skips:
+
+- Entries whose `new` file no longer exists.
+- Entries whose `old` target already exists (conflict).
+
+With `--dry-run`, nothing is renamed. With `--clean-log`, entries that were
+successfully restored are removed from the log by rewriting it.
+
+### `rename`
+
+Renames matched files to `prefix_<index>.<ext>` starting from `--index-start`.
+**It does not detect existing indices** and may overwrite same-named files —
+use with care. For safe renaming, prefer `uni`.
+
+### `detect`
+
+Prints two lines:
+
+```
+<max existing index>
+<next available index>
+```
+
+### `index`
+
+Prints the index sequence (`start`, `start+1`, ...) formatted with
+`--index-max-length` and `--index-fill-text`, without touching files.
+
+### `name` / `path`
+
+Print the **preview** of new file names / new full paths, respectively.
+No files are renamed.
+
+### `name/list` / `path/list`
+
+List current target file names / full paths. No file operations.
+
+### `name/edit/add`
+
+Adds `--prefix` at the start and `--suffix` before the extension. At least one
+of `--prefix` / `--suffix` must be set. With `--dry-run`, only previews.
+
+### `name/edit/del`
+
+Removes, in order:
+
+1. `--prefix` from the start (`TrimPrefix`)
+2. `--suffix` from the end of the base name (`TrimSuffix`)
+3. `--text-pattern` globally (regex replace)
+
+At least one of `--prefix` / `--suffix` / `--text-pattern` must be set.
+With `--dry-run`, only previews.
+
+### `jpg/compress` / `png/compress`
+
+Decodes the image with the Go standard library and re-encodes it:
+
+- JPEG: `jpeg.Encode` with `Quality = --quality`
+- PNG: `png.Encoder` with default compression
+
+Output names use `--compressed-suffix` and the original extension
+(`.jpg` for JPEG input, `.png` for PNG). Files that already end with the
+compressed suffix are skipped to avoid double compression.
+
+### `pdf2png`
+
+Requires `pdftocairo` in `PATH`. Outputs one image per page as
+`<base><converted-suffix>-<page>.<png|jpg>`. Files already ending with the
+converted suffix are skipped.
+
+### `encode` / `decode`
+
+- Key derivation: `SHA-256(password)` used as the AES key.
+- Mode: AES-CTR with a random IV prepended to the output.
+- Encrypted files are written as `<original>.<safe-file-suffix>`.
+- `decode` forces the suffix filter to `--safe-file-suffix` (ignores `-e`).
+- `--clean` deletes the source after encrypt / deletes the encrypted file
+  after decrypt.
+
+### `--dry-run`
+
+In `--dry-run` mode:
+
+- `uni/undo`, `name/edit/add`, `name/edit/del`, `jpg/compress`,
+  `png/compress`, `pdf2png` only print what **would** happen.
+- No files are renamed, compressed, converted, or deleted.
+
+Note: `encode` / `decode` do not currently honor `--dry-run`; use with care.
+
+---
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Invalid arguments (e.g. missing `--password`, no edit options) |
+
+Individual per-file failures are printed inline and do not abort the run.
+
+---
+
+## Version
+
+`v2026.12.13`
+
+## Author
+
+ymc-github <yemiancheng1993@163.com> (https://github.com/ymc-github)
+
+---
+
+## Notes
+
+- `pdf2png` depends on `pdftocairo` (poppler-utils). Install it before use.
+- `encode` / `decode` derive the key from `SHA-256(password)`; the same
+  password must be used for decryption. There is no password verification —
+  wrong passwords produce garbage output rather than an error.
+- `--dry-run` is honored by edit/compress/convert/undo commands, but
+  **not** by `encode` / `decode`.
+- `uni` never overwrites: it starts from the detected max index + 1 and writes
+  `uni.log` for later `uni/undo`.
