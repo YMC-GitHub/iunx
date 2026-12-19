@@ -16,12 +16,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
+// 版本信息
 const Version = "v2026.12.19"
 const Author = "ymc-github <yemiancheng1993@163.com> (https://github.com/ymc-gitHub)"
 
@@ -89,6 +91,7 @@ PDF 转图片参数（pdf2png 使用）
       --format                输出格式: png, jpg, jpeg       (默认: png)
       --dpi                   渲染 DPI                      (默认: 200)
       --converted-suffix      转换后文件名后缀               (默认: -converted)
+      --temp-dir              ASCII 临时目录（桥接用）       (默认: 系统临时目录)
 
 通用预览
       --dry-run               仅预览，不落盘（编辑/压缩/转换/undo/归档类命令使用）
@@ -118,6 +121,9 @@ PDF 转图片参数（pdf2png 使用）
 
   # PDF 转 PNG（DPI 200）
   {bin} --cmd pdf2png -i images -e pdf --format png --dpi 200
+
+  # PDF 转 PNG 并指定 ASCII 临时目录
+  {bin} --cmd pdf2png -i images -e pdf --format jpg --temp-dir "C:\temp\iunx"
 
   # 加密并删除原文
   {bin} --cmd encode -i images --password "secret" --clean
@@ -374,6 +380,17 @@ var cmdUsages = map[string]string{
       自动跳过已以 <converted-suffix> 结尾的产物，避免重复转换。
       加 --dry-run 仅预览，不落盘。
 
+Windows 兼容说明：
+      pdftocairo 在 Windows 上无法可靠创建含非 ASCII 字符的输出路径（目录名或文件名）。
+      本命令对含非 ASCII 的输出路径自动启用临时 ASCII 桥接：
+      复制源 PDF 到 ASCII 临时目录下以程序名命名的子目录（如 <Temp>\\iunx\\pdf2png）
+      -> pdftocairo 转换 -> 拷贝产物到目标中文名 -> 清理临时文件。
+      临时目录选取优先级：
+        1. --temp-dir（若指定，且必须为纯 ASCII）
+        2. os.TempDir()（若为纯 ASCII）
+        3. 平台级兜底（Windows: C:\\Windows\\Temp；其他: /tmp）
+      转换后会校验产物是否存在，避免"退出码 0 但无输出"的伪成功。
+
 适用参数：
   -i, --image-dir         目标目录（默认: images）
   -e, --file-suffix-pattern 文件后缀过滤（默认: jpeg,jpg,png；本命令建议 pdf）
@@ -381,15 +398,17 @@ var cmdUsages = map[string]string{
   --format                输出格式: png, jpg, jpeg（默认: png）
   --dpi                   渲染 DPI（默认: 200）
   --converted-suffix      转换后文件名后缀（默认: -converted）
+  --temp-dir              ASCII 临时目录（桥接用，默认: 系统临时目录）
   --dry-run               仅预览，不落盘
 
 依赖：
-  pdftocairo 需在 PATH 中。Windows 可安装 poppler for Windows，
+  pdftocairo 需在 PATH 中。Windows 可安装 poppler for Windows 或 unpin poppler-utils，
   Linux/Alpine 可 apk add poppler-utils，Debian/Ubuntu 可 apt install poppler-utils。
 
 示例：
   {bin} --cmd pdf2png -i images -e pdf --format png --dpi 200
   {bin} --cmd pdf2png -i images -e pdf --format jpg --dpi 150 --dry-run
+  {bin} --cmd pdf2png -i images -e pdf --format jpg --temp-dir "C:\\temp\\iunx"
 `,
 
 	"path": `用法: {bin} --cmd path [选项]
@@ -458,6 +477,7 @@ var cmdUsages = map[string]string{
 `,
 }
 
+// binName 返回当前可执行文件名（去掉 .exe 后缀）
 func binName() string {
 	name := filepath.Base(os.Args[0])
 	name = strings.TrimSuffix(name, ".exe")
@@ -509,6 +529,7 @@ type Options struct {
 	Format           string
 	DPI              int
 	ConvertedSuffix  string
+	TempDir          string
 	Password         string
 	SafeSuffix       string
 	Clean            bool
@@ -569,6 +590,7 @@ func main() {
 	flag.StringVar(&opt.Format, "format", "png", "")
 	flag.IntVar(&opt.DPI, "dpi", 200, "")
 	flag.StringVar(&opt.ConvertedSuffix, "converted-suffix", "-converted", "")
+	flag.StringVar(&opt.TempDir, "temp-dir", "", "")
 	flag.StringVar(&opt.LogFile, "log-file", "", "")
 	flag.BoolVar(&opt.CleanLog, "clean-log", false, "")
 	flag.StringVar(&opt.OutDir, "out-dir", "", "")
@@ -664,6 +686,77 @@ func getImageFiles(dir string, exts string) ([]string, error) {
 	return files, nil
 }
 
+// isASCIIPath 判断路径是否只含 ASCII 可打印字符（0x20-0x7E）。
+// pdftocairo 在 Windows 上无法可靠创建含非 ASCII 的输出路径。
+func isASCIIPath(p string) bool {
+	for _, r := range p {
+		if r < 0x20 || r > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfTempDir 返回用于 pdftocairo 桥接的临时子目录：
+// <root>/<binName 的 ASCII 安全名>/pdf2png，并在需要时创建。
+//
+// root 选取优先级：
+//  1. override（--temp-dir）；若指定但含非 ASCII，直接返回错误
+//  2. os.TempDir()（若其路径为纯 ASCII）
+//  3. 平台级 ASCII 临时目录（Windows: C:\Windows\Temp；其他: /tmp）
+//  4. 都不可用则返回错误
+//
+// 子目录名取可执行文件名（去掉 .exe），若含非 ASCII 则回退为 "iunx"。
+func pdfTempDir(override string) (string, error) {
+	base := binName()
+	if !isASCIIPath(base) {
+		base = "iunx"
+	}
+
+	// 优先使用 --temp-dir；显式指定但非 ASCII 时直接报错，不静默回退
+	if override != "" {
+		if !isASCIIPath(override) {
+			return "", fmt.Errorf("--temp-dir 含非 ASCII 字符，无法用于 pdftocairo 桥接: %q", override)
+		}
+		sub := filepath.Join(override, base, "pdf2png")
+		if err := os.MkdirAll(sub, 0755); err != nil {
+			return "", fmt.Errorf("创建 --temp-dir 子目录失败 (%s): %w", sub, err)
+		}
+		return sub, nil
+	}
+
+	// 候选根目录，按优先级排列
+	var roots []string
+	if td := os.TempDir(); td != "" && isASCIIPath(td) {
+		roots = append(roots, td)
+	}
+	if runtime.GOOS == "windows" {
+		roots = append(roots, `C:\Windows\Temp`)
+	} else {
+		roots = append(roots, "/tmp")
+	}
+
+	var lastErr error
+	for _, root := range roots {
+		if !isASCIIPath(root) {
+			continue
+		}
+		sub := filepath.Join(root, base, "pdf2png")
+		if err := os.MkdirAll(sub, 0755); err != nil {
+			lastErr = err
+			continue
+		}
+		return sub, nil
+	}
+	if lastErr != nil {
+		return "", fmt.Errorf("无法创建 ASCII 临时目录: %w", lastErr)
+	}
+	return "", fmt.Errorf("无法找到可用的 ASCII 临时目录（os.TempDir()=%q）", os.TempDir())
+}
+
+// ------------------------------
+// uni.log 读写
+// ------------------------------
 func uniLogPath(dir, logFile string) string {
 	if logFile != "" {
 		return logFile
@@ -738,6 +831,9 @@ func rewriteUniLog(logPath string, entries []uniLogEntry) error {
 	return os.Rename(tmp, logPath)
 }
 
+// ------------------------------
+// AES 加解密
+// ------------------------------
 func generateKey(pwd string) []byte {
 	h := sha256.Sum256([]byte(pwd))
 	return h[:]
@@ -765,6 +861,7 @@ func encryptFile(inPath, outPath string, key []byte) error {
 	io.Copy(&cipher.StreamWriter{S: stream, W: outf}, inf)
 	return nil
 }
+
 func decryptFile(inPath, outPath string, key []byte) error {
 	inf, err := os.Open(inPath)
 	if err != nil {
@@ -912,7 +1009,7 @@ func formatTimePattern(pattern string, t time.Time) string {
 	return replacer.Replace(pattern)
 }
 
-// copyFile 拷贝文件（用于归档 copy 模式）
+// copyFile 拷贝文件（用于归档 copy 模式与 ASCII 桥接）
 func copyFile(src, dst string) error {
 	inf, err := os.Open(src)
 	if err != nil {
@@ -935,6 +1032,25 @@ func copyFile(src, dst string) error {
 	return err
 }
 
+// dirHasPrefixExt 检查目录下是否存在以 prefix 开头、以 ext 结尾的文件。
+func dirHasPrefixExt(dir, prefix, ext string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	lowExt := strings.ToLower(ext)
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasPrefix(n, prefix) && strings.HasSuffix(strings.ToLower(n), lowExt) {
+			return true
+		}
+	}
+	return false
+}
+
+// ------------------------------
+// 命令执行
+// ------------------------------
 func executeCommand(opt Options) {
 	cmd := opt.Cmd
 	dir := opt.ImageDir
@@ -956,6 +1072,7 @@ func executeCommand(opt Options) {
 	format := opt.Format
 	dpi := opt.DPI
 	convertedSuffix := opt.ConvertedSuffix
+	tempDir := opt.TempDir
 	logFile := opt.LogFile
 	cleanLog := opt.CleanLog
 	outDir := opt.OutDir
@@ -1288,7 +1405,7 @@ func executeCommand(opt Options) {
 			outExt = ".jpg"
 		}
 		skipSuffix := strings.ToLower(convertedSuffix) + outExt
-		for _, fname := range targetFiles {
+		for i, fname := range targetFiles {
 			low := strings.ToLower(fname)
 			if strings.HasSuffix(low, skipSuffix) {
 				fmt.Printf("pdf2png: %s 已是转换产物，跳过\n", fname)
@@ -1303,9 +1420,76 @@ func executeCommand(opt Options) {
 					fname, outPrefix, outExt, format, dpi)
 				continue
 			}
-			if err := pdfToImages(src, outPrefix, format, dpi); err != nil {
-				fmt.Printf("pdf2png 失败: %s (%v)\n", fname, err)
-				continue
+
+			targetBase := basePrefix + convertedSuffix
+
+			if isASCIIPath(outPrefix) {
+				// 纯 ASCII：直接转换
+				if err := pdfToImages(src, outPrefix, format, dpi); err != nil {
+					fmt.Printf("pdf2png 失败: %s (%v)\n", fname, err)
+					continue
+				}
+				if !dirHasPrefixExt(dir, targetBase, outExt) {
+					fmt.Printf("pdf2png 失败: %s (未生成任何输出文件)\n", fname)
+					continue
+				}
+			} else {
+				// 含非 ASCII：临时 ASCII 桥接。
+				// pdftocairo 要求整个输出路径都是 ASCII，
+				// 临时文件放到 <ASCII temp>/<binName>/pdf2png。
+				tmpDir, err := pdfTempDir(tempDir)
+				if err != nil {
+					fmt.Printf("pdf2png 失败: %s (创建临时目录: %v)\n", fname, err)
+					continue
+				}
+				tmpBaseName := fmt.Sprintf("iunx_pdf_%d", i)
+				tmpBase := filepath.Join(tmpDir, tmpBaseName)
+				tmpPDF := tmpBase + ".pdf"
+
+				if err := copyFile(src, tmpPDF); err != nil {
+					fmt.Printf("pdf2png 失败: %s (临时拷贝: %v)\n", fname, err)
+					continue
+				}
+				err = pdfToImages(tmpPDF, tmpBase, format, dpi)
+				os.Remove(tmpPDF)
+				if err != nil {
+					fmt.Printf("pdf2png 失败: %s (%v)\n", fname, err)
+					continue
+				}
+
+				// 扫描临时目录下的产物，拷贝到 dir 里的目标中文名，然后删临时文件
+				entries, _ := os.ReadDir(tmpDir)
+				moved := 0
+				for _, e := range entries {
+					name := e.Name()
+					if !strings.HasPrefix(name, tmpBaseName) {
+						continue
+					}
+					if !strings.HasSuffix(strings.ToLower(name), outExt) {
+						continue
+					}
+					rest := strings.TrimPrefix(name, tmpBaseName)
+					var targetName string
+					if strings.HasPrefix(rest, "-") {
+						targetName = targetBase + rest
+					} else if strings.HasPrefix(rest, ".") {
+						targetName = targetBase + "-1" + rest
+					} else {
+						continue
+					}
+					srcTmp := filepath.Join(tmpDir, name)
+					dstTmp := filepath.Join(dir, targetName)
+					if err := copyFile(srcTmp, dstTmp); err != nil {
+						fmt.Printf("pdf2png 拷贝失败: %s -> %s (%v)\n", name, targetName, err)
+						continue
+					}
+					os.Remove(srcTmp)
+					moved++
+				}
+				if moved == 0 || !dirHasPrefixExt(dir, targetBase, outExt) {
+					fmt.Printf("pdf2png 失败: %s (未生成任何输出文件)\n", fname)
+					continue
+				}
 			}
 			fmt.Printf("pdf2png: %s -> %s-<page>%s (format=%s, dpi=%d)\n",
 				fname, outPrefix, outExt, format, dpi)
