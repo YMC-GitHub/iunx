@@ -24,13 +24,13 @@ import (
 )
 
 // 版本信息
-const Version = "v2026.12.19"
+const Version = "v2026.12.20"
 const Author = "ymc-github <yemiancheng1993@163.com> (https://github.com/ymc-gitHub)"
 
 var usage = `批量文件统一重命名 & AES加解密工具
 
 概要
-  {bin} 支持批量重命名、文件前后缀增删、按正则删除片段、图片压缩、PDF 转图片、AES 加解密等。
+  {bin} 支持批量重命名、文件前后缀增删、按正则删除片段、归档、删除、图片压缩、PDF 转图片、AES 加解密等。
 
 用法
   {bin} [选项]
@@ -46,7 +46,8 @@ var usage = `批量文件统一重命名 & AES加解密工具
   name/list        列出当前目标文件的现有文件名
   name/edit/add    给文件名添加前缀/后缀（支持 --dry-run）
   name/edit/del    从文件名移除前缀/后缀/正则匹配片段（支持 --dry-run）
-  name/todir       归档匹配到的文件到归档目录（支持 copy/move、--dry-run）
+  file/todir       归档匹配到的文件到归档目录（支持 copy/move、--dry-run）
+  file/rm          删除匹配到的文件（支持 soft/hard、--soft-label、--text-pattern、--dry-run）
   jpg/compress     压缩 JPEG（按 --quality 重编码，输出 *-compressed.jpg）
   png/compress     压缩 PNG（重新编码，输出 *-compressed.png）
   pdf2png          PDF 转图片（依赖 pdftocairo，支持 png/jpg，输出 *-converted.*）
@@ -78,10 +79,15 @@ uni 日志参数（uni、uni/undo 使用）
       --suffix                添加/移除的后缀（扩展名前）   (默认: 空)
       --text-pattern          要删除的正则（任意位置匹配）   (默认: 空，忽略)
 
-归档参数（name/todir 使用）
+归档参数（file/todir 使用）
       --out-dir               归档目录的父目录              (默认: 与 -i 相同)
       --out-dir-name          归档目录名，支持时间表达式    (默认: archive-%Y%m%d)
       --copy-mode             归档模式: copy / move         (默认: copy)
+
+删除参数（file/rm 使用）
+      --rm-mode               删除模式: soft / hard         (默认: soft)
+      --soft-label            软删除标识（追加到文件名末尾）(默认: .del)
+      --text-pattern          文件名正则替换（空则不改名）   (默认: 空，忽略)
 
 压缩参数（jpg/compress、png/compress 使用）
       --quality               JPEG 质量 1..100               (默认: 80)
@@ -94,7 +100,7 @@ PDF 转图片参数（pdf2png 使用）
       --temp-dir              ASCII 临时目录（桥接用）       (默认: 系统临时目录)
 
 通用预览
-      --dry-run               仅预览，不落盘（编辑/压缩/转换/undo/归档类命令使用）
+      --dry-run               仅预览，不落盘（编辑/删除/压缩/转换/undo/归档类命令使用）
 
 加解密参数（encode/decode 使用）
       --password              加解密密码                    (必填)
@@ -113,8 +119,13 @@ PDF 转图片参数（pdf2png 使用）
   {bin} --cmd name/edit/add -i images --prefix "2026-" --suffix "-done" --dry-run
 
   # 归档文件到归档目录（默认拷贝，按日期命名）
-  {bin} --cmd name/todir -i images -e jpg,png --out-dir-name "archive-%Y%m%d" --dry-run
-  {bin} --cmd name/todir -i images -e jpg,png --copy-mode move
+  {bin} --cmd file/todir -i images -e jpg,png --out-dir-name "archive-%Y%m%d" --dry-run
+  {bin} --cmd file/todir -i images -e jpg,png --copy-mode move
+
+  # 软删除匹配到的文件（追加 --soft-label，默认 .del）
+  {bin} --cmd file/rm -i images -e jpg --dry-run
+  {bin} --cmd file/rm -i images -e jpg --soft-label ".deleted"
+  {bin} --cmd file/rm -i images -e jpg --rm-mode hard --text-pattern "-copy"
 
   # 压缩 JPEG（quality 80）
   {bin} --cmd jpg/compress -i images -e jpg,jpeg --quality 80
@@ -132,6 +143,8 @@ PDF 转图片参数（pdf2png 使用）
   {bin} help <cmd>   查看指定命令的详细帮助
   例如: {bin} help uni
         {bin} help uni/undo
+        {bin} help file/todir
+        {bin} help file/rm
         {bin} help pdf2png
         {bin} help encode
 `
@@ -295,7 +308,7 @@ var cmdUsages = map[string]string{
   {bin} --cmd name/edit/del -i images --text-pattern '-?\d{8}' --dry-run
 `,
 
-	"name/todir": `用法: {bin} --cmd name/todir [选项]
+	"file/todir": `用法: {bin} --cmd file/todir [选项]
 
 功能：把匹配到的文件归档到归档目录。归档目录由 --out-dir-name 指定名字，
       其父目录由 --out-dir 指定；若 --out-dir 未指定则使用 -i 的目录。
@@ -327,9 +340,44 @@ var cmdUsages = map[string]string{
   %S  两位秒（00..59）
 
 示例：
-  {bin} --cmd name/todir -i images -e jpg,png --out-dir-name "archive-%Y%m%d" --dry-run
-  {bin} --cmd name/todir -i images -e jpg --copy-mode move
-  {bin} --cmd name/todir -i images -e jpg --out-dir /tmp/backup --out-dir-name "bak-%Y%m%d-%H%M%S" --copy-mode copy
+  {bin} --cmd file/todir -i images -e jpg,png --out-dir-name "archive-%Y%m%d" --dry-run
+  {bin} --cmd file/todir -i images -e jpg --copy-mode move
+  {bin} --cmd file/todir -i images -e jpg --out-dir /tmp/backup --out-dir-name "bak-%Y%m%d-%H%M%S" --copy-mode copy
+`,
+
+	"file/rm": `用法: {bin} --cmd file/rm [选项]
+
+功能：删除匹配到的文件。支持软删除与硬删除两种模式。
+
+删除模式（--rm-mode）：
+  soft    软删除：在文件名末尾追加 --soft-label（默认 ".del"），不真正删除
+  hard    硬删除：os.Remove 真正删除文件
+
+--soft-label：
+  软删除时追加到文件名末尾的标识，默认 ".del"。
+  若文件名已以该标识结尾，跳过，避免重复追加。
+
+--text-pattern：
+  若指定，先对文件名（不含扩展名）做正则替换；替换后名字变化则按新名处理。
+  软删除时在替换后的名字末尾追加 --soft-label；硬删除时仍删除原文件。
+  正则无效会直接报错并跳过该文件。
+
+加 --dry-run 仅预览，不落盘。
+
+适用参数：
+  -i, --image-dir         目标目录（默认: images）
+  -e, --file-suffix-pattern 文件后缀过滤（默认: jpeg,jpg,png）
+  --file-name-pattern     文件名关键词过滤（默认: *）
+  --rm-mode               删除模式: soft / hard（默认: soft）
+  --soft-label            软删除标识（追加到文件名末尾，默认: .del）
+  --text-pattern          文件名正则替换（空则不改名）
+  --dry-run               仅预览，不落盘
+
+示例：
+  {bin} --cmd file/rm -i images -e jpg --dry-run
+  {bin} --cmd file/rm -i images -e jpg --soft-label ".deleted"
+  {bin} --cmd file/rm -i images -e jpg --rm-mode hard
+  {bin} --cmd file/rm -i images -e jpg --rm-mode soft --text-pattern "-copy"
 `,
 
 	"jpg/compress": `用法: {bin} --cmd jpg/compress [选项]
@@ -524,6 +572,8 @@ type Options struct {
 	OutDir           string
 	OutDirName       string
 	CopyMode         string
+	RmMode           string
+	SoftLabel        string
 	Quality          int
 	CompressedSuffix string
 	Format           string
@@ -596,6 +646,8 @@ func main() {
 	flag.StringVar(&opt.OutDir, "out-dir", "", "")
 	flag.StringVar(&opt.OutDirName, "out-dir-name", "archive-%Y%m%d", "")
 	flag.StringVar(&opt.CopyMode, "copy-mode", "copy", "")
+	flag.StringVar(&opt.RmMode, "rm-mode", "soft", "")
+	flag.StringVar(&opt.SoftLabel, "soft-label", ".del", "")
 
 	flag.Parse()
 
@@ -1078,6 +1130,8 @@ func executeCommand(opt Options) {
 	outDir := opt.OutDir
 	outDirName := opt.OutDirName
 	copyMode := opt.CopyMode
+	rmMode := opt.RmMode
+	softLabel := opt.SoftLabel
 
 	switch cmd {
 
@@ -1262,7 +1316,10 @@ func executeCommand(opt Options) {
 			fmt.Printf("name/edit/del: %s -> %s\n", fname, newName)
 		}
 
-	case "name/todir":
+	// ==============================
+	// file/todir：归档匹配到的文件到归档目录
+	// ==============================
+	case "file/todir":
 		if len(targetFiles) == 0 {
 			fmt.Println("未匹配到文件")
 			return
@@ -1295,10 +1352,10 @@ func executeCommand(opt Options) {
 		}
 
 		if dryRun {
-			fmt.Printf("name/todir(dry-run): 归档目录 = %s (mode=%s)\n", archiveDir, mode)
+			fmt.Printf("file/todir(dry-run): 归档目录 = %s (mode=%s)\n", archiveDir, mode)
 			for _, fname := range targetFiles {
 				dst := filepath.Join(archiveDir, fname)
-				fmt.Printf("name/todir(dry-run)[%s]: %s -> %s\n", actionVerb, fname, dst)
+				fmt.Printf("file/todir(dry-run)[%s]: %s -> %s\n", actionVerb, fname, dst)
 			}
 			return
 		}
@@ -1312,25 +1369,135 @@ func executeCommand(opt Options) {
 			src := filepath.Join(dir, fname)
 			dst := filepath.Join(archiveDir, fname)
 			if _, err := os.Stat(dst); err == nil {
-				fmt.Printf("name/todir: 跳过（目标已存在）%s -> %s\n", src, dst)
+				fmt.Printf("file/todir: 跳过（目标已存在）%s -> %s\n", src, dst)
 				continue
 			}
 			if mode == "copy" {
 				if err := copyFile(src, dst); err != nil {
-					fmt.Printf("name/todir 拷贝失败: %s -> %s (%v)\n", src, dst, err)
+					fmt.Printf("file/todir 拷贝失败: %s -> %s (%v)\n", src, dst, err)
 					continue
 				}
-				fmt.Printf("name/todir[copy]: %s -> %s\n", src, dst)
+				fmt.Printf("file/todir[copy]: %s -> %s\n", src, dst)
 			} else {
 				if err := os.Rename(src, dst); err != nil {
-					fmt.Printf("name/todir 移动失败: %s -> %s (%v)\n", src, dst, err)
+					fmt.Printf("file/todir 移动失败: %s -> %s (%v)\n", src, dst, err)
 					continue
 				}
-				fmt.Printf("name/todir[move]: %s -> %s\n", src, dst)
+				fmt.Printf("file/todir[move]: %s -> %s\n", src, dst)
 			}
 			count++
 		}
-		fmt.Printf("name/todir 完成: %s %d 个文件到 %s (mode=%s)\n", actionName, count, archiveDir, mode)
+		fmt.Printf("file/todir 完成: %s %d 个文件到 %s (mode=%s)\n", actionName, count, archiveDir, mode)
+
+	// ==============================
+	// file/rm：删除匹配到的文件（soft / hard）
+	// ==============================
+	case "file/rm":
+		if len(targetFiles) == 0 {
+			fmt.Println("未匹配到文件")
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(rmMode))
+		if mode == "" {
+			mode = "soft"
+		}
+		if mode != "soft" && mode != "hard" {
+			fmt.Printf("错误：--rm-mode 只支持 soft 或 hard，当前为 %q\n", rmMode)
+			return
+		}
+
+		// 软删除标识，空值兜底回退 ".del"
+		delSuffix := softLabel
+		if delSuffix == "" {
+			delSuffix = ".del"
+		}
+
+		// 预编译 --text-pattern，避免每个文件重复编译
+		var textReg *regexp.Regexp
+		if textPattern != "" {
+			reg, err := regexp.Compile(textPattern)
+			if err != nil {
+				fmt.Printf("错误：--text-pattern 正则无效: %v\n", err)
+				return
+			}
+			textReg = reg
+		}
+
+		actionName := "软删除"
+		if mode == "hard" {
+			actionName = "硬删除"
+		}
+
+		if dryRun {
+			fmt.Printf("file/rm(dry-run): mode=%s soft-label=%s\n", mode, delSuffix)
+		}
+
+		count := 0
+		for _, fname := range targetFiles {
+			// 软删除：已是 delSuffix 结尾的跳过，避免重复
+			if mode == "soft" && strings.HasSuffix(strings.ToLower(fname), strings.ToLower(delSuffix)) {
+				if dryRun {
+					fmt.Printf("file/rm(dry-run): 跳过（已是软删除产物）%s\n", fname)
+				} else {
+					fmt.Printf("file/rm: 跳过（已是软删除产物）%s\n", fname)
+				}
+				continue
+			}
+
+			// --text-pattern：对文件名做正则替换；若替换后变化，按新名处理
+			newName := fname
+			if textReg != nil {
+				ext := filepath.Ext(fname)
+				base := strings.TrimSuffix(fname, ext)
+				replaced := textReg.ReplaceAllString(base, "")
+				newName = replaced + ext
+			}
+
+			src := filepath.Join(dir, fname)
+
+			if mode == "soft" {
+				// 软删除：在原文件（或替换后的新名）末尾追加 delSuffix
+				targetName := newName + delSuffix
+				dst := filepath.Join(dir, targetName)
+				if dryRun {
+					fmt.Printf("file/rm(dry-run)[soft]: %s -> %s\n", fname, targetName)
+					count++
+					continue
+				}
+				// 若替换后名字与原名不同，先重命名再做软删除
+				if newName != fname {
+					renamed := filepath.Join(dir, newName)
+					if err := os.Rename(src, renamed); err != nil {
+						fmt.Printf("file/rm 重命名失败: %s -> %s (%v)\n", fname, newName, err)
+						continue
+					}
+					src = renamed
+				}
+				if _, err := os.Stat(dst); err == nil {
+					fmt.Printf("file/rm: 跳过（目标已存在）%s -> %s\n", filepath.Base(src), targetName)
+					continue
+				}
+				if err := os.Rename(src, dst); err != nil {
+					fmt.Printf("file/rm 软删除失败: %s -> %s (%v)\n", fname, targetName, err)
+					continue
+				}
+				fmt.Printf("file/rm[soft]: %s -> %s\n", fname, targetName)
+			} else {
+				// 硬删除：真正删除原文件
+				if dryRun {
+					fmt.Printf("file/rm(dry-run)[hard]: %s\n", fname)
+					count++
+					continue
+				}
+				if err := os.Remove(src); err != nil {
+					fmt.Printf("file/rm 硬删除失败: %s (%v)\n", fname, err)
+					continue
+				}
+				fmt.Printf("file/rm[hard]: %s\n", fname)
+			}
+			count++
+		}
+		fmt.Printf("file/rm 完成: %s %d 个文件 (mode=%s)\n", actionName, count, mode)
 
 	case "jpg/compress":
 		if len(targetFiles) == 0 {
