@@ -19,10 +19,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// 版本信息
-const Version = "v2026.12.13"
+const Version = "v2026.12.19"
 const Author = "ymc-github <yemiancheng1993@163.com> (https://github.com/ymc-gitHub)"
 
 var usage = `批量文件统一重命名 & AES加解密工具
@@ -44,6 +44,7 @@ var usage = `批量文件统一重命名 & AES加解密工具
   name/list        列出当前目标文件的现有文件名
   name/edit/add    给文件名添加前缀/后缀（支持 --dry-run）
   name/edit/del    从文件名移除前缀/后缀/正则匹配片段（支持 --dry-run）
+  name/todir       归档匹配到的文件到归档目录（支持 copy/move、--dry-run）
   jpg/compress     压缩 JPEG（按 --quality 重编码，输出 *-compressed.jpg）
   png/compress     压缩 PNG（重新编码，输出 *-compressed.png）
   pdf2png          PDF 转图片（依赖 pdftocairo，支持 png/jpg，输出 *-converted.*）
@@ -75,6 +76,11 @@ uni 日志参数（uni、uni/undo 使用）
       --suffix                添加/移除的后缀（扩展名前）   (默认: 空)
       --text-pattern          要删除的正则（任意位置匹配）   (默认: 空，忽略)
 
+归档参数（name/todir 使用）
+      --out-dir               归档目录的父目录              (默认: 与 -i 相同)
+      --out-dir-name          归档目录名，支持时间表达式    (默认: archive-%Y%m%d)
+      --copy-mode             归档模式: copy / move         (默认: copy)
+
 压缩参数（jpg/compress、png/compress 使用）
       --quality               JPEG 质量 1..100               (默认: 80)
       --compressed-suffix     压缩后文件名后缀               (默认: -compressed)
@@ -85,7 +91,7 @@ PDF 转图片参数（pdf2png 使用）
       --converted-suffix      转换后文件名后缀               (默认: -converted)
 
 通用预览
-      --dry-run               仅预览，不落盘（编辑/压缩/转换/undo 类命令使用）
+      --dry-run               仅预览，不落盘（编辑/压缩/转换/undo/归档类命令使用）
 
 加解密参数（encode/decode 使用）
       --password              加解密密码                    (必填)
@@ -102,6 +108,10 @@ PDF 转图片参数（pdf2png 使用）
 
   # 预览给文件名加前后缀
   {bin} --cmd name/edit/add -i images --prefix "2026-" --suffix "-done" --dry-run
+
+  # 归档文件到归档目录（默认拷贝，按日期命名）
+  {bin} --cmd name/todir -i images -e jpg,png --out-dir-name "archive-%Y%m%d" --dry-run
+  {bin} --cmd name/todir -i images -e jpg,png --copy-mode move
 
   # 压缩 JPEG（quality 80）
   {bin} --cmd jpg/compress -i images -e jpg,jpeg --quality 80
@@ -279,6 +289,43 @@ var cmdUsages = map[string]string{
   {bin} --cmd name/edit/del -i images --text-pattern '-?\d{8}' --dry-run
 `,
 
+	"name/todir": `用法: {bin} --cmd name/todir [选项]
+
+功能：把匹配到的文件归档到归档目录。归档目录由 --out-dir-name 指定名字，
+      其父目录由 --out-dir 指定；若 --out-dir 未指定则使用 -i 的目录。
+      --out-dir-name 支持时间表达式（如 %Y%m%d、%Y-%m-%d、%H%M%S 等），
+      会在执行时按当前时间格式化。若归档目录不存在会自动创建。
+      目标目录中已存在同名文件时跳过该文件，避免覆盖。
+      加 --dry-run 仅预览，不落盘。
+
+归档模式（--copy-mode）：
+  copy    拷贝文件到归档目录，原目录保持不变（默认）
+  move    移动文件到归档目录，原目录文件被移除
+
+适用参数：
+  -i, --image-dir         目标目录（默认: images）
+  -e, --file-suffix-pattern 文件后缀过滤（默认: jpeg,jpg,png）
+  --file-name-pattern     文件名关键词过滤（默认: *）
+  --out-dir               归档目录的父目录（默认: 与 -i 相同）
+  --out-dir-name          归档目录名（支持时间表达式，默认: archive-%Y%m%d）
+  --copy-mode             归档模式: copy / move（默认: copy）
+  --dry-run               仅预览，不落盘
+
+时间表达式占位符：
+  %Y  四位年份（如 2026）
+  %y  两位年份（如 26）
+  %m  两位月份（01..12）
+  %d  两位日期（01..31）
+  %H  两位小时（00..23）
+  %M  两位分钟（00..59）
+  %S  两位秒（00..59）
+
+示例：
+  {bin} --cmd name/todir -i images -e jpg,png --out-dir-name "archive-%Y%m%d" --dry-run
+  {bin} --cmd name/todir -i images -e jpg --copy-mode move
+  {bin} --cmd name/todir -i images -e jpg --out-dir /tmp/backup --out-dir-name "bak-%Y%m%d-%H%M%S" --copy-mode copy
+`,
+
 	"jpg/compress": `用法: {bin} --cmd jpg/compress [选项]
 
 功能：压缩 JPEG 图片。对目标文件用 Go 标准库解码后按 --quality 重新编码，
@@ -411,7 +458,6 @@ var cmdUsages = map[string]string{
 `,
 }
 
-// binName 返回当前可执行文件名（去掉 .exe 后缀）
 func binName() string {
 	name := filepath.Base(os.Args[0])
 	name = strings.TrimSuffix(name, ".exe")
@@ -428,15 +474,46 @@ func renderHelp(text string) string {
 
 func printCmdHelp(cmd string) {
 	if cmd == "" {
-		fmt.Fprintf(os.Stderr, renderHelp(usage))
+		fmt.Fprint(os.Stderr, renderHelp(usage))
 		return
 	}
 	if text, ok := cmdUsages[cmd]; ok {
-		fmt.Fprintf(os.Stderr, renderHelp(text))
+		fmt.Fprint(os.Stderr, renderHelp(text))
 		return
 	}
 	fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", cmd)
-	fmt.Fprintf(os.Stderr, renderHelp(usage))
+	fmt.Fprint(os.Stderr, renderHelp(usage))
+}
+
+// Options 聚合 executeCommand 的全部参数。
+type Options struct {
+	Cmd              string
+	ImageDir         string
+	FileSuffixPatrn  string
+	FileNamePattern  string
+	DryRun           bool
+	NamePrefix       string
+	IndexStart       int
+	IndexMaxLen      int
+	IndexFillText    string
+	LogFile          string
+	CleanLog         bool
+	EditPrefix       string
+	EditSuffix       string
+	TextPattern      string
+	OutDir           string
+	OutDirName       string
+	CopyMode         string
+	Quality          int
+	CompressedSuffix string
+	Format           string
+	DPI              int
+	ConvertedSuffix  string
+	Password         string
+	SafeSuffix       string
+	Clean            bool
+	AllFiles         []string
+	TargetFiles      []string
 }
 
 func main() {
@@ -450,71 +527,53 @@ func main() {
 	}
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, renderHelp(usage))
+		fmt.Fprint(os.Stderr, renderHelp(usage))
 	}
 
 	var (
-		cmd             string
-		imageDir        string
-		namePrefix      string
-		indexStart      int
-		indexMaxLen     int
-		indexFillText   string
-		fileSuffixPatrn string
-		fileNamePattern string
-		password        string
-		safeSuffix      string
-		clean           bool
-		help            bool
-		version         bool
-		author          bool
-		editPrefix      string
-		editSuffix      string
-		textPattern     string
-		dryRun          bool
-		quality         int
-		compressedSuffix string
-		format          string
-		dpi             int
-		convertedSuffix string
-		logFile         string
-		cleanLog        bool
+		opt     Options
+		help    bool
+		version bool
+		author  bool
 	)
 
-	flag.StringVar(&cmd, "c", "rename", "")
-	flag.StringVar(&cmd, "cmd", "rename", "")
-	flag.StringVar(&imageDir, "i", "images", "")
-	flag.StringVar(&imageDir, "image-dir", "images", "")
-	flag.StringVar(&namePrefix, "p", "iunx", "")
-	flag.StringVar(&namePrefix, "name-prefix", "iunx", "")
-	flag.IntVar(&indexStart, "s", 1, "")
-	flag.IntVar(&indexStart, "index-start", 1, "")
-	flag.IntVar(&indexMaxLen, "l", 4, "")
-	flag.IntVar(&indexMaxLen, "index-max-length", 4, "")
-	flag.StringVar(&indexFillText, "f", "0", "")
-	flag.StringVar(&indexFillText, "index-fill-text", "0", "")
-	flag.StringVar(&fileSuffixPatrn, "e", "jpeg,jpg,png", "")
-	flag.StringVar(&fileSuffixPatrn, "file-suffix-pattern", "jpeg,jpg,png", "")
-	flag.StringVar(&fileNamePattern, "file-name-pattern", "*", "")
-	flag.StringVar(&password, "password", "", "")
-	flag.StringVar(&safeSuffix, "safe-file-suffix", "enc", "")
-	flag.BoolVar(&clean, "clean", false, "")
+	flag.StringVar(&opt.Cmd, "c", "rename", "")
+	flag.StringVar(&opt.Cmd, "cmd", "rename", "")
+	flag.StringVar(&opt.ImageDir, "i", "images", "")
+	flag.StringVar(&opt.ImageDir, "image-dir", "images", "")
+	flag.StringVar(&opt.NamePrefix, "p", "iunx", "")
+	flag.StringVar(&opt.NamePrefix, "name-prefix", "iunx", "")
+	flag.IntVar(&opt.IndexStart, "s", 1, "")
+	flag.IntVar(&opt.IndexStart, "index-start", 1, "")
+	flag.IntVar(&opt.IndexMaxLen, "l", 4, "")
+	flag.IntVar(&opt.IndexMaxLen, "index-max-length", 4, "")
+	flag.StringVar(&opt.IndexFillText, "f", "0", "")
+	flag.StringVar(&opt.IndexFillText, "index-fill-text", "0", "")
+	flag.StringVar(&opt.FileSuffixPatrn, "e", "jpeg,jpg,png", "")
+	flag.StringVar(&opt.FileSuffixPatrn, "file-suffix-pattern", "jpeg,jpg,png", "")
+	flag.StringVar(&opt.FileNamePattern, "file-name-pattern", "*", "")
+	flag.StringVar(&opt.Password, "password", "", "")
+	flag.StringVar(&opt.SafeSuffix, "safe-file-suffix", "enc", "")
+	flag.BoolVar(&opt.Clean, "clean", false, "")
 	flag.BoolVar(&help, "h", false, "")
 	flag.BoolVar(&help, "help", false, "")
 	flag.BoolVar(&version, "v", false, "")
 	flag.BoolVar(&version, "version", false, "")
 	flag.BoolVar(&author, "author", false, "")
-	flag.StringVar(&editPrefix, "prefix", "", "")
-	flag.StringVar(&editSuffix, "suffix", "", "")
-	flag.StringVar(&textPattern, "text-pattern", "", "")
-	flag.BoolVar(&dryRun, "dry-run", false, "")
-	flag.IntVar(&quality, "quality", 80, "")
-	flag.StringVar(&compressedSuffix, "compressed-suffix", "-compressed", "")
-	flag.StringVar(&format, "format", "png", "")
-	flag.IntVar(&dpi, "dpi", 200, "")
-	flag.StringVar(&convertedSuffix, "converted-suffix", "-converted", "")
-	flag.StringVar(&logFile, "log-file", "", "")
-	flag.BoolVar(&cleanLog, "clean-log", false, "")
+	flag.StringVar(&opt.EditPrefix, "prefix", "", "")
+	flag.StringVar(&opt.EditSuffix, "suffix", "", "")
+	flag.StringVar(&opt.TextPattern, "text-pattern", "", "")
+	flag.BoolVar(&opt.DryRun, "dry-run", false, "")
+	flag.IntVar(&opt.Quality, "quality", 80, "")
+	flag.StringVar(&opt.CompressedSuffix, "compressed-suffix", "-compressed", "")
+	flag.StringVar(&opt.Format, "format", "png", "")
+	flag.IntVar(&opt.DPI, "dpi", 200, "")
+	flag.StringVar(&opt.ConvertedSuffix, "converted-suffix", "-converted", "")
+	flag.StringVar(&opt.LogFile, "log-file", "", "")
+	flag.BoolVar(&opt.CleanLog, "clean-log", false, "")
+	flag.StringVar(&opt.OutDir, "out-dir", "", "")
+	flag.StringVar(&opt.OutDirName, "out-dir-name", "archive-%Y%m%d", "")
+	flag.StringVar(&opt.CopyMode, "copy-mode", "copy", "")
 
 	flag.Parse()
 
@@ -531,24 +590,24 @@ func main() {
 		return
 	}
 
-	if cmd == "decode" {
-		fileSuffixPatrn = safeSuffix
+	if opt.Cmd == "decode" {
+		opt.FileSuffixPatrn = opt.SafeSuffix
 	}
 
-	allFiles, err := getImageFiles(imageDir, fileSuffixPatrn)
+	allFiles, err := getImageFiles(opt.ImageDir, opt.FileSuffixPatrn)
 	if err != nil {
 		fmt.Println("读取文件错误:", err)
 		return
 	}
+	opt.AllFiles = allFiles
 
-	var targetFiles []string
 	for _, f := range allFiles {
-		if fileNamePattern == "*" || strings.Contains(f, fileNamePattern) {
-			targetFiles = append(targetFiles, f)
+		if opt.FileNamePattern == "*" || strings.Contains(f, opt.FileNamePattern) {
+			opt.TargetFiles = append(opt.TargetFiles, f)
 		}
 	}
 
-	executeCommand(cmd, imageDir, namePrefix, indexStart, indexMaxLen, indexFillText, allFiles, targetFiles, password, safeSuffix, clean, editPrefix, editSuffix, textPattern, dryRun, quality, compressedSuffix, format, dpi, convertedSuffix, logFile, cleanLog)
+	executeCommand(opt)
 }
 
 func detectMaxIndex(files []string, prefix string) int {
@@ -605,10 +664,6 @@ func getImageFiles(dir string, exts string) ([]string, error) {
 	return files, nil
 }
 
-// ------------------------------
-// uni.log 读写
-// ------------------------------
-// uniLogPath 计算日志路径：优先 --log-file，否则 <dir>/uni.log
 func uniLogPath(dir, logFile string) string {
 	if logFile != "" {
 		return logFile
@@ -616,7 +671,6 @@ func uniLogPath(dir, logFile string) string {
 	return filepath.Join(dir, "uni.log")
 }
 
-// appendUniLog 追加一条 "uni: old -> new" 记录
 func appendUniLog(logPath, oldName, newName string) error {
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -627,13 +681,11 @@ func appendUniLog(logPath, oldName, newName string) error {
 	return err
 }
 
-// uniLogEntry 一条日志
 type uniLogEntry struct {
 	Old string
 	New string
 }
 
-// readUniLog 读取日志，按行解析 "uni: old -> new"
 func readUniLog(logPath string) ([]uniLogEntry, error) {
 	f, err := os.Open(logPath)
 	if err != nil {
@@ -643,7 +695,6 @@ func readUniLog(logPath string) ([]uniLogEntry, error) {
 
 	var entries []uniLogEntry
 	sc := bufio.NewScanner(f)
-	// 文件名可能较长，放宽 buffer
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
@@ -668,7 +719,6 @@ func readUniLog(logPath string) ([]uniLogEntry, error) {
 	return entries, nil
 }
 
-// rewriteUniLog 用保留的条目重写日志（用于 --clean-log）
 func rewriteUniLog(logPath string, entries []uniLogEntry) error {
 	tmp := logPath + ".tmp"
 	f, err := os.Create(tmp)
@@ -688,9 +738,6 @@ func rewriteUniLog(logPath string, entries []uniLogEntry) error {
 	return os.Rename(tmp, logPath)
 }
 
-// ------------------------------
-// AES 加解密
-// ------------------------------
 func generateKey(pwd string) []byte {
 	h := sha256.Sum256([]byte(pwd))
 	return h[:]
@@ -718,7 +765,6 @@ func encryptFile(inPath, outPath string, key []byte) error {
 	io.Copy(&cipher.StreamWriter{S: stream, W: outf}, inf)
 	return nil
 }
-
 func decryptFile(inPath, outPath string, key []byte) error {
 	inf, err := os.Open(inPath)
 	if err != nil {
@@ -851,19 +897,71 @@ func pdfToImages(pdfPath, outPrefix, format string, dpi int) error {
 	return nil
 }
 
-// ------------------------------
-// 命令执行
-// ------------------------------
-func executeCommand(
-	cmd, dir, prefix string,
-	start, maxLen int, fill string,
-	allFiles, targetFiles []string,
-	password, suffix string, clean bool,
-	editPrefix, editSuffix, textPattern string, dryRun bool,
-	quality int, compressedSuffix string,
-	format string, dpi int, convertedSuffix string,
-	logFile string, cleanLog bool,
-) {
+// formatTimePattern 将常见时间占位符替换为实际时间值
+// 支持：%Y(年4位) %y(年2位) %m(月2位) %d(日2位) %H(时2位) %M(分2位) %S(秒2位)
+func formatTimePattern(pattern string, t time.Time) string {
+	replacer := strings.NewReplacer(
+		"%Y", fmt.Sprintf("%04d", t.Year()),
+		"%y", fmt.Sprintf("%02d", t.Year()%100),
+		"%m", fmt.Sprintf("%02d", int(t.Month())),
+		"%d", fmt.Sprintf("%02d", t.Day()),
+		"%H", fmt.Sprintf("%02d", t.Hour()),
+		"%M", fmt.Sprintf("%02d", t.Minute()),
+		"%S", fmt.Sprintf("%02d", t.Second()),
+	)
+	return replacer.Replace(pattern)
+}
+
+// copyFile 拷贝文件（用于归档 copy 模式）
+func copyFile(src, dst string) error {
+	inf, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer inf.Close()
+
+	info, err := inf.Stat()
+	if err != nil {
+		return err
+	}
+
+	outf, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+	if err != nil {
+		return err
+	}
+	defer outf.Close()
+
+	_, err = io.Copy(outf, inf)
+	return err
+}
+
+func executeCommand(opt Options) {
+	cmd := opt.Cmd
+	dir := opt.ImageDir
+	prefix := opt.NamePrefix
+	start := opt.IndexStart
+	maxLen := opt.IndexMaxLen
+	fill := opt.IndexFillText
+	allFiles := opt.AllFiles
+	targetFiles := opt.TargetFiles
+	password := opt.Password
+	suffix := opt.SafeSuffix
+	clean := opt.Clean
+	editPrefix := opt.EditPrefix
+	editSuffix := opt.EditSuffix
+	textPattern := opt.TextPattern
+	dryRun := opt.DryRun
+	quality := opt.Quality
+	compressedSuffix := opt.CompressedSuffix
+	format := opt.Format
+	dpi := opt.DPI
+	convertedSuffix := opt.ConvertedSuffix
+	logFile := opt.LogFile
+	cleanLog := opt.CleanLog
+	outDir := opt.OutDir
+	outDirName := opt.OutDirName
+	copyMode := opt.CopyMode
+
 	switch cmd {
 
 	case "uni":
@@ -891,9 +989,6 @@ func executeCommand(
 		}
 		fmt.Printf("uni 日志: %s\n", logPath)
 
-	// ==============================
-	// uni/undo：按 uni.log 反向恢复
-	// ==============================
 	case "uni/undo":
 		logPath := uniLogPath(dir, logFile)
 		entries, err := readUniLog(logPath)
@@ -909,7 +1004,6 @@ func executeCommand(
 		var kept []uniLogEntry
 		var done, skipped int
 
-		// 逆序恢复，避免链式重命名（A->B, B->C）时顺序错乱
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := entries[i]
 			newPath := filepath.Join(dir, e.New)
@@ -940,24 +1034,16 @@ func executeCommand(
 			}
 			fmt.Printf("uni/undo: %s -> %s\n", e.New, e.Old)
 			done++
-			// 默认不保留已恢复条目；仅当 --clean-log 时才重写日志
-			// 非 clean-log 时 kept 不追加，等价于"逻辑上已消费"
 			if !cleanLog {
-				// 保留原日志不动，便于人工核对
 				kept = append(kept, e)
 			}
 		}
 
 		if cleanLog && !dryRun {
-			// 注意：kept 目前只包含 dry-run 或未 clean 的条目；
-			// 这里我们希望"成功恢复的条目从日志移除"，所以需要重新计算。
-			// 简化：clean-log 语义 = 恢复成功的条目不再写回日志。
-			// 重新遍历 entries，过滤掉"已成功恢复"的条目。
 			var remain []uniLogEntry
 			for _, e := range entries {
 				newPath := filepath.Join(dir, e.New)
 				oldPath := filepath.Join(dir, e.Old)
-				// 若 new 已不存在且 old 存在，认为已恢复，移除
 				if _, errN := os.Stat(newPath); errN != nil {
 					if _, errO := os.Stat(oldPath); errO == nil {
 						continue
@@ -1058,6 +1144,76 @@ func executeCommand(
 			}
 			fmt.Printf("name/edit/del: %s -> %s\n", fname, newName)
 		}
+
+	case "name/todir":
+		if len(targetFiles) == 0 {
+			fmt.Println("未匹配到文件")
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(copyMode))
+		if mode == "" {
+			mode = "copy"
+		}
+		if mode != "copy" && mode != "move" {
+			fmt.Printf("错误：--copy-mode 只支持 copy 或 move，当前为 %q\n", copyMode)
+			return
+		}
+
+		parentDir := dir
+		if outDir != "" {
+			parentDir = outDir
+		}
+		now := time.Now()
+		dirName := formatTimePattern(outDirName, now)
+		if dirName == "" {
+			dirName = "archive"
+		}
+		archiveDir := filepath.Join(parentDir, dirName)
+
+		actionName := "拷贝"
+		actionVerb := "copy"
+		if mode == "move" {
+			actionName = "移动"
+			actionVerb = "move"
+		}
+
+		if dryRun {
+			fmt.Printf("name/todir(dry-run): 归档目录 = %s (mode=%s)\n", archiveDir, mode)
+			for _, fname := range targetFiles {
+				dst := filepath.Join(archiveDir, fname)
+				fmt.Printf("name/todir(dry-run)[%s]: %s -> %s\n", actionVerb, fname, dst)
+			}
+			return
+		}
+
+		if err := os.MkdirAll(archiveDir, 0755); err != nil {
+			fmt.Printf("创建归档目录失败: %v\n", err)
+			return
+		}
+		count := 0
+		for _, fname := range targetFiles {
+			src := filepath.Join(dir, fname)
+			dst := filepath.Join(archiveDir, fname)
+			if _, err := os.Stat(dst); err == nil {
+				fmt.Printf("name/todir: 跳过（目标已存在）%s -> %s\n", src, dst)
+				continue
+			}
+			if mode == "copy" {
+				if err := copyFile(src, dst); err != nil {
+					fmt.Printf("name/todir 拷贝失败: %s -> %s (%v)\n", src, dst, err)
+					continue
+				}
+				fmt.Printf("name/todir[copy]: %s -> %s\n", src, dst)
+			} else {
+				if err := os.Rename(src, dst); err != nil {
+					fmt.Printf("name/todir 移动失败: %s -> %s (%v)\n", src, dst, err)
+					continue
+				}
+				fmt.Printf("name/todir[move]: %s -> %s\n", src, dst)
+			}
+			count++
+		}
+		fmt.Printf("name/todir 完成: %s %d 个文件到 %s (mode=%s)\n", actionName, count, archiveDir, mode)
 
 	case "jpg/compress":
 		if len(targetFiles) == 0 {
